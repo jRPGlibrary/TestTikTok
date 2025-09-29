@@ -4,7 +4,7 @@ const pkg = require('./package.json');
 
 // Configuration
 const CONFIG = {
-    TIKTOK_USERNAME: ["jrpgcontentcreator","misternibel"],
+    TIKTOK_USERNAME: ["jrpgcontentcreator"],
     WS_PORT: 8080,
     RECONNECT_DELAY: 5000,
     LOG_LEVEL: 'info' // 'debug', 'info', 'warn', 'error'
