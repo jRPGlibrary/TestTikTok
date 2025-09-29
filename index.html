@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="UTF-8">
+<title>TikTok Live Monitor</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<button id="test-mode" class="test-button" title="Injecter un message de test">Mode test</button>
+<div id="container"></div>
+
+<script>
+const container = document.getElementById('container');
+const ws = new WebSocket('ws://localhost:8080');
+
+const testBtn = document.getElementById('test-mode');
+
+function renderMessage(payload) {
+    const { type, data } = payload || {};
+    if (!type) return;
+
+    const div = document.createElement('div');
+    div.classList.add('message', type);
+
+    // Normaliser les champs
+    const isObjectData = data && typeof data === 'object';
+    const username = isObjectData ? (data.username || '') : '';
+    const avatarUrl = isObjectData ? (data.avatarUrl || '') : '';
+
+    // Construire le texte du message
+    let messageContent = '';
+    if (isObjectData) {
+        if (type === 'gift') {
+            const giftName = data.giftName || 'Cadeau';
+            const giftCount = data.giftCount || 1;
+            messageContent = data.message || `🎁 ${username} a envoyé: ${giftName} x${giftCount}`;
+        } else {
+            messageContent = data.message || '';
+        }
+    } else if (typeof data === 'string') {
+        messageContent = data; // ancien format (ex: leave)
+    }
+
+    // Avatar
+    const avatarDiv = document.createElement('div');
+    avatarDiv.className = 'avatar';
+    if (avatarUrl) {
+        const imgElement = document.createElement('img');
+        imgElement.src = avatarUrl;
+        imgElement.alt = username || 'Avatar';
+        imgElement.onerror = function () {
+            this.style.display = 'none';
+            avatarDiv.style.backgroundColor = '#555';
+        };
+        avatarDiv.appendChild(imgElement);
+    }
+
+    // Contenu
+    const contentDiv = document.createElement('div');
+    contentDiv.className = 'content';
+    if (username) {
+        const usernameDiv = document.createElement('div');
+        usernameDiv.className = 'username';
+        usernameDiv.textContent = username;
+        contentDiv.appendChild(usernameDiv);
+    }
+    const messageDiv = document.createElement('div');
+    messageDiv.textContent = messageContent || '';
+    contentDiv.appendChild(messageDiv);
+
+    // Assembler et injecter
+    div.appendChild(avatarDiv);
+    div.appendChild(contentDiv);
+    container.appendChild(div);
+    container.scrollTop = container.scrollHeight;
+
+    // Retirer après 15s
+    setTimeout(() => div.remove(), 15000);
+}
+
+function handleIncomingMessage(msg) {
+    try {
+        const parsed = JSON.parse(msg.data);
+        renderMessage(parsed);
+    } catch (error) {
+        console.error('Erreur de traitement du message:', error);
+        console.log('Message brut:', msg?.data);
+    }
+}
+
+ws.onmessage = handleIncomingMessage;
+
+function injectTestMessage(custom = {}) {
+    const eventTypes = ['chat', 'member', 'follow', 'gift', 'sub'];
+    const type = custom.type || eventTypes[Math.floor(Math.random() * eventTypes.length)];
+    let username = custom.username || localStorage.getItem('testUsername');
+    if (!username) {
+        username = prompt('Entrez votre pseudo pour le test :', 'TestUser') || 'TestUser';
+        localStorage.setItem('testUsername', username);
+    }
+
+    const avatarUrl = custom.avatarUrl || `https://i.pravatar.cc/80?u=${encodeURIComponent(username)}`;
+    const defaultMessageByType = {
+        chat: 'Ceci est un message de chat de test',
+        member: `👋 Bienvenue ${username} !`,
+        follow: `✨ Merci pour le follow, ${username} !`,
+        gift: `🎁 ${username} a envoyé: Rose x1`,
+        sub: `⭐ Merci pour l\'abonnement, ${username} !`
+    };
+    const message = custom.message || defaultMessageByType[type] || 'Message de test';
+    const extra = type === 'gift' ? { giftName: 'Rose', giftCount: 1, giftValue: 1 } : {};
+
+    const fakeMsg = {
+        data: JSON.stringify({
+            type,
+            data: { username, message, avatarUrl, ...extra },
+            timestamp: new Date().toISOString()
+        })
+    };
+
+    handleIncomingMessage(fakeMsg);
+}
+
+testBtn.addEventListener('click', () => injectTestMessage());
+</script>
+</body>
+</html>
