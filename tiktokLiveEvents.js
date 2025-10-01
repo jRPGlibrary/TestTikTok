@@ -1,13 +1,16 @@
 const { WebcastPushConnection } = require('tiktok-live-connector');
 const WebSocket = require('ws');
-const pkg = require('./package.json');
+const http = require('http');
+const https = require('https');
+const { URL } = require('url');
 
 // Configuration
 const CONFIG = {
     TIKTOK_USERNAME: ["jrpgcontentcreator"],
-    WS_PORT: 8080,
+    WS_PORT: 8081,
     RECONNECT_DELAY: 5000,
-    LOG_LEVEL: 'info' // 'debug', 'info', 'warn', 'error'
+    LOG_LEVEL: 'info', // 'debug', 'info', 'warn', 'error'
+    EUR_PER_DIAMOND: 0.004 // taux pour logs serveur (affichage euros)
 };
 
 // Logger
@@ -67,13 +70,24 @@ class Logger {
 class WebSocketManager {
     constructor(port) {
         this.port = port;
-        this.server = null;
+        this.server = null; // WebSocket server
+        this.httpServer = null; // HTTP server (pour proxy d'images)
         this.initialize();
     }
 
     initialize() {
         try {
-            this.server = new WebSocket.Server({ port: this.port });
+            // Créer un serveur HTTP pour héberger le proxy d'images et le WebSocket
+            this.httpServer = http.createServer(this.handleHttpRequest.bind(this));
+            this.httpServer.on('error', (err) => {
+                Logger.error('Erreur serveur HTTP', err);
+            });
+            this.httpServer.listen(this.port, () => {
+                Logger.info(`Serveur HTTP démarré sur le port ${this.port}`);
+            });
+
+            // Attacher le serveur WebSocket sur le serveur HTTP existant
+            this.server = new WebSocket.Server({ server: this.httpServer });
             this.server.on('connection', this.handleConnection.bind(this));
             this.server.on('error', this.handleError.bind(this));
             Logger.info(`Serveur WebSocket démarré sur le port ${this.port}`);
@@ -83,8 +97,78 @@ class WebSocketManager {
         }
     }
 
+    // Proxy d'images pour éviter les blocages ORB/CORS
+    handleHttpRequest(req, res) {
+        try {
+            const urlObj = new URL(req.url, `http://localhost:${this.port}`);
+            if (urlObj.pathname === '/imgProxy') {
+                const targetUrlStr = urlObj.searchParams.get('url');
+                if (!targetUrlStr) {
+                    res.writeHead(400, { 'Content-Type': 'text/plain' });
+                    res.end('Paramètre "url" manquant');
+                    return;
+                }
+                let targetUrl;
+                try {
+                    targetUrl = new URL(targetUrlStr);
+                } catch {
+                    res.writeHead(400, { 'Content-Type': 'text/plain' });
+                    res.end('URL invalide');
+                    return;
+                }
+                if (!['http:', 'https:'].includes(targetUrl.protocol)) {
+                    res.writeHead(415, { 'Content-Type': 'text/plain' });
+                    res.end('Protocole non supporté');
+                    return;
+                }
+                const fetcher = targetUrl.protocol === 'https:' ? https : http;
+                const request = fetcher.get(targetUrl.toString(), (remoteRes) => {
+                    const contentType = remoteRes.headers['content-type'] || 'application/octet-stream';
+                    if (!String(contentType).startsWith('image/')) {
+                        // Si ce n'est pas une image, ne pas transmettre (évite mauvais affichage)
+                        res.writeHead(415, { 'Content-Type': 'text/plain', 'Cache-Control': 'no-cache' });
+                        res.end('Contenu non image');
+                        remoteRes.resume();
+                        return;
+                    }
+                    res.writeHead(200, {
+                        'Content-Type': contentType,
+                        'Cache-Control': 'public, max-age=300'
+                    });
+                    remoteRes.pipe(res);
+                });
+                request.on('error', (err) => {
+                    Logger.warn('Erreur proxy image', { error: String(err) });
+                    res.writeHead(502, { 'Content-Type': 'text/plain' });
+                    res.end('Erreur de récupération d\'image');
+                });
+                return;
+            }
+            // Route par défaut
+            res.writeHead(404, { 'Content-Type': 'text/plain' });
+            res.end('Not Found');
+        } catch (err) {
+            Logger.error('Erreur handleHttpRequest', err);
+            try {
+                res.writeHead(500, { 'Content-Type': 'text/plain' });
+                res.end('Erreur serveur');
+            } catch {}
+        }
+    }
+
     handleConnection(ws) {
         Logger.info('Nouvelle connexion UI établie');
+        // Envoyer la configuration au nouveau client (taux €/diamant)
+        try {
+            const cfgMsg = JSON.stringify({
+                type: 'config',
+                data: { eurPerDiamond: CONFIG.EUR_PER_DIAMOND },
+                timestamp: new Date().toISOString()
+            });
+            ws.send(cfgMsg);
+        } catch (err) {
+            Logger.warn('Impossible d\'envoyer la config au client', err);
+        }
         
         ws.on('error', (err) => {
             Logger.error('Erreur WebSocket client', err);
@@ -134,6 +218,23 @@ class TikTokEventHandler {
     constructor(wsManager) {
         this.wsManager = wsManager;
         this.activeViewers = new Map(); // Pour suivre les spectateurs actifs
+        this.giftBuffer = new Map(); // Buffer des cadeaux en streak, clé: nickname:giftName
+        this.giftDedup = new Map(); // Anti-doublon rapide: clé: pseudo:giftName:count
+    }
+
+    // Table de secours: valeur en diamants par nom de cadeau (si diamondCount absent)
+    getDiamondsFromName(name = '') {
+        const map = {
+            'rose': 1,
+            "gant d'or": 10,
+            'golden glove': 10,
+            'finger heart': 5,
+            'perfume': 20,
+            'tik tok': 1,
+            'tiktok': 1
+        };
+        const key = String(name).trim().toLowerCase();
+        return map[key] || 0;
     }
 
     // Utilitaires centralisés
@@ -146,6 +247,40 @@ class TikTokEventHandler {
             if (data.pictureUrl) return data.pictureUrl;
             if (data.sender && data.sender.profilePicture) return data.sender.profilePicture;
             return '';
+        } catch {
+            return '';
+        }
+    }
+
+    // Extraction robuste de la valeur unitaire en diamants depuis les différentes
+    // structures de données possibles retournées par tiktok-live-connector
+    extractDiamondsUnit(data, fallbackName) {
+        const candidates = [
+            data?.diamondCount,
+            data?.giftValue,
+            data?.gift?.diamondCount,
+            data?.gift?.cost?.diamond,
+            data?.giftDetails?.diamondCount,
+            data?.gift_details?.diamond_count
+        ];
+        for (const v of candidates) {
+            const n = Number(v);
+            if (Number.isFinite(n) && n > 0) return n;
+        }
+        return this.getDiamondsFromName(fallbackName || data?.giftName || '');
+    }
+
+    getNickname(data) {
+        try {
+            if (!data) return '';
+            return (
+                data.nickname ||
+                data.userProfile?.nickname ||
+                data.user?.nickname ||
+                data.user?.uniqueId ||
+                data.sender?.nickname ||
+                ''
+            );
         } catch {
             return '';
         }
@@ -216,12 +351,12 @@ class TikTokEventHandler {
 
     handleFollow(data) {
         try {
-            if (!data || !data.userProfile || !data.userProfile.nickname) {
-                Logger.debug('Données de follow incomplètes', data);
+            const nickname = this.getNickname(data);
+            if (!nickname) {
+                Logger.warn('Follow reçu sans pseudo détectable', data);
                 return;
             }
             
-            const nickname = data.userProfile.nickname;
             const avatarUrl = this.getAvatarUrl(data);
             this.updateActiveViewer(nickname, { isFollower: true, avatarUrl });
             
@@ -245,24 +380,62 @@ class TikTokEventHandler {
                 Logger.debug('Données de cadeau invalides');
                 return;
             }
-            
-            const pseudo = data.nickname || "Inconnu";
+            const pseudo = this.getNickname(data) || data.nickname || "Inconnu";
             const giftName = data.giftName || "Gift inconnu";
-            const giftCount = data.repeatCount || data.repeatEnd || 1;
-            const giftValue = data.diamondCount || 0;
             const avatarUrl = this.getAvatarUrl(data);
             this.updateActiveViewer(pseudo, { avatarUrl });
-            
-            Logger.info(`🎁 ${pseudo} a envoyé: ${giftName} x${giftCount} (${giftValue} diamants)`);
-            
+
+            // Valeur unitaire en diamants (priorité: champs natifs, sinon table de secours sur le nom)
+            const unitDiamonds = this.extractDiamondsUnit(data, giftName);
+            const repeatCount = Number(data.repeatCount || 0);
+            const giftCountRaw = Number(data.giftCount || 1);
+            const repeatEnd = !!data.repeatEnd;
+
+            // Gestion des streaks: ne compter que l'événement final (repeatEnd=true)
+            const bufferKey = `${pseudo}:${giftName}`;
+            if (!repeatEnd && repeatCount > 0) {
+                // Événement intermédiaire (streak en cours)
+                this.giftBuffer.set(bufferKey, { pseudo, giftName, repeatCount, unitDiamonds, avatarUrl, ts: Date.now() });
+                Logger.debug(`🎁 Streak en cours: ${pseudo} — ${giftName} x${repeatCount} (en attente de fin)`);
+                return; // ne pas diffuser/interpréter pour éviter le double comptage
+            }
+
+            // Déterminer la quantité effective
+            const effectiveCount = repeatCount > 0 ? repeatCount : giftCountRaw;
+            const totalDiamonds = unitDiamonds * (effectiveCount || 1);
+            const euros = totalDiamonds * CONFIG.EUR_PER_DIAMOND;
+
+            // Nettoyer le buffer le cas échéant
+            if (this.giftBuffer.has(bufferKey)) {
+                this.giftBuffer.delete(bufferKey);
+            }
+
+            // Anti-doublon: si le même cadeau (même count) arrive ~immédiatement, ignorer
+            const dedupKey = `${pseudo}:${giftName}:${effectiveCount}`;
+            const now = Date.now();
+            const lastTs = this.giftDedup.get(dedupKey) || 0;
+            if (now - lastTs < 800) {
+                Logger.warn('Doublon cadeau détecté, ignoré', { pseudo, giftName, effectiveCount });
+                return;
+            }
+            this.giftDedup.set(dedupKey, now);
+
+            Logger.info(
+                `🎁 ${pseudo} a envoyé: ${giftName} x${effectiveCount} ` +
+                `(${unitDiamonds} diamants chacun, total ${totalDiamonds} — ${euros.toFixed(2)}€)`,
+                { repeatCount, repeatEnd, giftCount: giftCountRaw }
+            );
+
             // Envoyer le message avec l'avatar
             this.wsManager.broadcast('gift', {
                 username: pseudo,
-                message: `🎁 ${pseudo} a envoyé: ${giftName} x${giftCount}`,
+                message: `🎁 ${pseudo} a envoyé: ${giftName} x${effectiveCount}`,
                 avatarUrl: avatarUrl,
                 giftName: giftName,
-                giftCount: giftCount,
-                giftValue: giftValue
+                giftCount: effectiveCount,
+                giftValue: unitDiamonds,
+                totalDiamonds: totalDiamonds,
+                giftEuros: euros
             });
         } catch (err) {
             Logger.error('Erreur lors du traitement du cadeau', err);
@@ -341,7 +514,8 @@ class TikTokEventHandler {
 class TikTokLiveManager {
     constructor(username) {
         this.username = username;
-        this.wsManager = new WebSocketManager(CONFIG.WS_PORT);
+        const wsPort = Number(process.env.WS_PORT) || CONFIG.WS_PORT;
+        this.wsManager = new WebSocketManager(wsPort);
         this.eventHandler = new TikTokEventHandler(this.wsManager);
         this.connection = null;
         this.connectionAttempts = 0;
@@ -360,7 +534,7 @@ class TikTokLiveManager {
         try {
             this.connection = new WebcastPushConnection(this.username, {
                  fetchRoomInfoOnConnect: true,
-                 enableExtendedGiftInfo: false, // Désactivé pour éviter l'erreur giftDetails.giftImage
+                 enableExtendedGiftInfo: true,
                  enableWebsocketUpgrade: true,
                  requestPollingIntervalMs: 2000,
                  clientParams: {
@@ -383,6 +557,17 @@ class TikTokLiveManager {
          this.connection.on('chat', data => this.eventHandler.handleChat(data));
          this.connection.on('member', data => this.eventHandler.handleMember(data));
          this.connection.on('follow', data => this.eventHandler.handleFollow(data));
+         // Fallback: certains connecteurs peuvent émettre un événement 'social' pour les follows
+         this.connection.on('social', data => {
+             try {
+                 const type = data?.eventType || data?.type || '';
+                 if (String(type).toLowerCase() === 'follow') {
+                     this.eventHandler.handleFollow(data);
+                 }
+             } catch (e) {
+                 Logger.debug('Événement social non exploitable', data);
+             }
+         });
          this.connection.on('gift', data => this.eventHandler.handleGift(data));
          this.connection.on('subscribe', data => this.eventHandler.handleSub(data));
          this.connection.on('roomUser', data => this.eventHandler.handleRoomUser(data));
@@ -456,8 +641,11 @@ class TikTokLiveManager {
 // Démarrage de l'application
 try {
     Logger.info('Démarrage de l\'application TikTok Live Events');
-    const configuredUsername = process.env.STREAMER_USERNAME || (pkg.config && pkg.config.tiktokUsername) || CONFIG.TIKTOK_USERNAME;
+    const usernameFromConfig = Array.isArray(CONFIG.TIKTOK_USERNAME) ? CONFIG.TIKTOK_USERNAME[0] : CONFIG.TIKTOK_USERNAME;
+    const configuredUsername = process.env.STREAMER_USERNAME || usernameFromConfig;
     Logger.info(`Streamer configuré: ${configuredUsername}`);
+    const wsPortInfo = Number(process.env.WS_PORT) || CONFIG.WS_PORT;
+    Logger.info(`Serveur WebSocket configuré sur le port ${wsPortInfo}`);
     const tiktokLive = new TikTokLiveManager(configuredUsername);
 } catch (err) {
     Logger.error('Erreur fatale lors du démarrage de l\'application', err);

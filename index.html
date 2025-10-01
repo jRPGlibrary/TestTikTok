@@ -3,15 +3,104 @@
 <head>
 <meta charset="UTF-8">
 <title>TikTok Live Monitor</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="styles.css">
 </head>
 <body>
-<button id="test-mode" class="test-button" title="Injecter un message de test">Mode test</button>
-<div id="container"></div>
+<div class="app">
+  <header class="header">
+    <div class="brand">
+      <span class="logo">TT Live</span>
+      <span class="title">TikTok Live Monitor</span>
+    </div>
+    <div class="header-right">
+      <span id="ws-status" class="status-pill offline" title="État WebSocket">Déconnecté</span>
+      <button id="reset-diamonds" class="test-button" title="Remettre les diamants à zéro (début de live)">Reset diamants</button>
+      <button id="test-mode" class="test-button" title="Injecter un message de test">Mode test</button>
+    </div>
+  </header>
+
+  <section id="stats" class="dashboard">
+    <div id="diamond-total" class="total-badge">Total diamants: 0</div>
+    <div id="euro-total" class="total-badge euro" title="Cliquer pour changer le taux €/diamant">Total euros: 0,00 €</div>
+  </section>
+
+  <div id="eur-rate-control" class="rate-control hidden">
+    <label for="eur-rate-input">Taux €/diamant</label>
+    <input id="eur-rate-input" type="number" step="0.0001" min="0" inputmode="decimal" />
+    <button id="eur-rate-save">Sauver</button>
+    <button id="eur-rate-cancel">Annuler</button>
+  </div>
+
+  <main class="feed">
+    <div id="container"></div>
+  </main>
+</div>
 
 <script>
 const container = document.getElementById('container');
-const ws = new WebSocket('ws://localhost:8080');
+const diamondTotalEl = document.getElementById('diamond-total');
+const euroTotalEl = document.getElementById('euro-total');
+
+let diamondTotal = Number(localStorage.getItem('diamondTotal')) || 0;
+let euroTotal = Number(localStorage.getItem('euroTotal')) || 0;
+const DEFAULT_EUR_PER_DIAMOND = 0.004; // taux par défaut, configurable (valeur exacte)
+let eurPerDiamond = Number(localStorage.getItem('eurPerDiamond')) || DEFAULT_EUR_PER_DIAMOND;
+// Migration: si l'ancien taux (0.05) est présent, remplace par le nouveau 0.004
+if (Math.abs(eurPerDiamond - 0.05) < 1e-9) {
+    eurPerDiamond = DEFAULT_EUR_PER_DIAMOND;
+    localStorage.setItem('eurPerDiamond', String(eurPerDiamond));
+}
+
+function formatEuro(amount) {
+    try {
+        return new Intl.NumberFormat('fr-FR', { style: 'currency', currency: 'EUR' }).format(amount);
+    } catch {
+        return `${amount.toFixed(2)} €`;
+    }
+}
+
+function updateDiamondTotalDisplay() {
+    if (diamondTotalEl) {
+        diamondTotalEl.textContent = `Total diamants: ${diamondTotal}`;
+    }
+    localStorage.setItem('diamondTotal', String(diamondTotal));
+}
+function updateEuroTotalDisplay() {
+    if (euroTotalEl) {
+        euroTotalEl.textContent = `Total euros: ${formatEuro(euroTotal)}`;
+    }
+    localStorage.setItem('euroTotal', String(euroTotal));
+    localStorage.setItem('eurPerDiamond', String(eurPerDiamond));
+}
+function resetTotals(reason = '') {
+    diamondTotal = 0;
+    euroTotal = 0;
+    updateDiamondTotalDisplay();
+    updateEuroTotalDisplay();
+    if (reason) console.log(`[UI] Réinitialisation des totaux — ${reason}`);
+}
+updateDiamondTotalDisplay();
+updateEuroTotalDisplay();
+const wsStatusEl = document.getElementById('ws-status');
+function setWsStatus(state, detail) {
+  if (!wsStatusEl) return;
+  wsStatusEl.classList.remove('online','offline','error');
+  switch(state){
+    case 'online': wsStatusEl.classList.add('online'); wsStatusEl.textContent = 'Connecté'; break;
+    case 'error': wsStatusEl.classList.add('error'); wsStatusEl.textContent = 'Erreur'; break;
+    default: wsStatusEl.classList.add('offline'); wsStatusEl.textContent = 'Déconnecté'; break;
+  }
+  if (detail) wsStatusEl.title = detail;
+}
+const WS_DEFAULT_PORT = 8081; // éviter conflit si 8080 déjà pris
+const wsPort = Number(localStorage.getItem('wsPort')) || WS_DEFAULT_PORT;
+const ws = new WebSocket(`ws://localhost:${wsPort}`);
+ws.onopen = () => { console.log('[UI] WebSocket connecté'); setWsStatus('online', `ws://localhost:${wsPort}`); };
+ws.onclose = () => { console.log('[UI] WebSocket déconnecté'); setWsStatus('offline', `ws://localhost:${wsPort}`); };
+ws.onerror = (e) => { console.error('[UI] WebSocket erreur', e); setWsStatus('error', `ws://localhost:${wsPort}`); };
 
 const testBtn = document.getElementById('test-mode');
 
@@ -33,9 +122,34 @@ function renderMessage(payload) {
         if (type === 'gift') {
             const giftName = data.giftName || 'Cadeau';
             const giftCount = data.giftCount || 1;
-            messageContent = data.message || `🎁 ${username} a envoyé: ${giftName} x${giftCount}`;
+            const giftValue = (data.totalDiamonds != null)
+                ? Number(data.totalDiamonds)
+                : (Number(data.giftValue || 0) * Number(giftCount));
+            const giftEuros = giftValue * eurPerDiamond;
+            messageContent = data.message || `🎁 ${username} a envoyé: ${giftName} x${giftCount} — ${giftValue} diamants — ${formatEuro(giftEuros)}`;
+            // Mettre à jour le cumul des diamants
+            diamondTotal += giftValue;
+            updateDiamondTotalDisplay();
+            // Mettre à jour le cumul des euros
+            euroTotal += giftEuros;
+            updateEuroTotalDisplay();
+            // Logs console UI
+            console.log(`[UI] Cadeau — ${username}: ${giftName} x${giftCount} | ${giftValue} diamants | ${formatEuro(giftEuros)}`);
+            console.log(`[UI] Cumul — Diamants: ${diamondTotal} | Euros: ${formatEuro(euroTotal)} (taux ${eurPerDiamond} €/diamant)`);
         } else {
             messageContent = data.message || '';
+            // Logs console UI pour autres messages
+            if (type === 'chat' && username) {
+                console.log(`[UI] Chat — ${username}: ${messageContent}`);
+            } else if (type === 'member' && username) {
+                console.log(`[UI] Nouveau membre — ${username}`);
+            } else if (type === 'follow' && username) {
+                console.log(`[UI] Nouveau follower — ${username}`);
+            } else if (type === 'sub' && username) {
+                console.log(`[UI] Abonnement — ${username}`);
+            } else if (type === 'leave') {
+                console.log(`[UI] Départ — ${messageContent}`);
+            }
         }
     } else if (typeof data === 'string') {
         messageContent = data; // ancien format (ex: leave)
@@ -45,8 +159,17 @@ function renderMessage(payload) {
     const avatarDiv = document.createElement('div');
     avatarDiv.className = 'avatar';
     if (avatarUrl) {
+        function proxifyAvatarUrl(url) {
+            try {
+                const u = new URL(url);
+                if (u.protocol === 'http:' || u.protocol === 'https:') {
+                    return `http://localhost:${wsPort}/imgProxy?url=${encodeURIComponent(url)}`;
+                }
+            } catch {}
+            return url;
+        }
         const imgElement = document.createElement('img');
-        imgElement.src = avatarUrl;
+        imgElement.src = proxifyAvatarUrl(avatarUrl);
         imgElement.alt = username || 'Avatar';
         imgElement.onerror = function () {
             this.style.display = 'none';
@@ -81,6 +204,20 @@ function renderMessage(payload) {
 function handleIncomingMessage(msg) {
     try {
         const parsed = JSON.parse(msg.data);
+        console.debug('[UI] Message reçu', parsed);
+        // Intercepter la config pour synchroniser le taux €/diamant
+        if (parsed?.type === 'config' && parsed?.data && typeof parsed.data === 'object') {
+            const serverRate = Number(parsed.data.eurPerDiamond);
+            if (Number.isFinite(serverRate) && serverRate > 0) {
+                eurPerDiamond = serverRate;
+                localStorage.setItem('eurPerDiamond', String(eurPerDiamond));
+                // Recalcule le cumul des euros à partir des diamants
+                euroTotal = diamondTotal * eurPerDiamond;
+                updateEuroTotalDisplay();
+                console.log(`[UI] Taux €/diamant synchronisé depuis le serveur: ${eurPerDiamond}`);
+            }
+            return; // ne pas afficher ce message dans le flux
+        }
         renderMessage(parsed);
     } catch (error) {
         console.error('Erreur de traitement du message:', error);
@@ -93,11 +230,7 @@ ws.onmessage = handleIncomingMessage;
 function injectTestMessage(custom = {}) {
     const eventTypes = ['chat', 'member', 'follow', 'gift', 'sub'];
     const type = custom.type || eventTypes[Math.floor(Math.random() * eventTypes.length)];
-    let username = custom.username || localStorage.getItem('testUsername');
-    if (!username) {
-        username = prompt('Entrez votre pseudo pour le test :', 'TestUser') || 'TestUser';
-        localStorage.setItem('testUsername', username);
-    }
+    let username = custom.username || localStorage.getItem('testUsername') || 'TestUser';
 
     const avatarUrl = custom.avatarUrl || `https://i.pravatar.cc/80?u=${encodeURIComponent(username)}`;
     const defaultMessageByType = {
@@ -122,6 +255,66 @@ function injectTestMessage(custom = {}) {
 }
 
 testBtn.addEventListener('click', () => injectTestMessage());
+
+// Contrôle du taux €/diamant sans prompt
+const eurRateControl = document.getElementById('eur-rate-control');
+const eurRateInput = document.getElementById('eur-rate-input');
+const eurRateSave = document.getElementById('eur-rate-save');
+const eurRateCancel = document.getElementById('eur-rate-cancel');
+
+function showRateControl() {
+    if (!eurRateControl) return;
+    eurRateControl.classList.remove('hidden');
+    if (eurRateInput) {
+        eurRateInput.value = String(eurPerDiamond);
+        eurRateInput.focus();
+        eurRateInput.select();
+    }
+}
+function hideRateControl() {
+    if (!eurRateControl) return;
+    eurRateControl.classList.add('hidden');
+}
+
+if (euroTotalEl) {
+    euroTotalEl.addEventListener('click', showRateControl);
+}
+if (eurRateSave) {
+    eurRateSave.addEventListener('click', () => {
+        const value = Number(eurRateInput?.value);
+        if (!Number.isNaN(value) && value > 0) {
+            eurPerDiamond = value;
+            localStorage.setItem('eurPerDiamond', String(eurPerDiamond));
+            // Recalcule le cumul en euros à partir des diamants
+            euroTotal = diamondTotal * eurPerDiamond;
+            updateEuroTotalDisplay();
+            console.log(`[UI] Nouveau taux €/diamant: ${eurPerDiamond}`);
+            hideRateControl();
+        } else {
+            console.warn('[UI] Taux invalide, merci d’entrer un nombre > 0');
+        }
+    });
+}
+if (eurRateCancel) {
+    eurRateCancel.addEventListener('click', hideRateControl);
+}
+if (eurRateInput) {
+    eurRateInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+            eurRateSave.click();
+        } else if (e.key === 'Escape') {
+            hideRateControl();
+        }
+    });
+}
+
+// Bouton reset des diamants (pour le début du live)
+const resetBtn = document.getElementById('reset-diamonds');
+if (resetBtn) {
+    resetBtn.addEventListener('click', () => {
+        resetTotals('début de live — reset manuel');
+    });
+}
 </script>
 </body>
 </html>
